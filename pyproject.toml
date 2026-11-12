@@ -25,7 +25,8 @@ Documentation = "https://github.com/Ajuntanaga/io24#readme"
 Issues = "https://github.com/Ajuntanaga/io24/issues"
 
 [project.optional-dependencies]
-test = ["pytest>=7,<10"]
+re = ["capstone>=5,<6"]
+test = ["pytest>=7,<10", "numpy>=1.24", "Pillow>=10"]
 
 [project.scripts]
 io24 = "io24:main"
@@ -34,17 +35,45 @@ io24-mixer = "io24gtk:main"
 io24-ucnet-shim = "ucnet_shim:main"
 io24-calibrate = "calibrate:main"
 io24-scene = "io24_scene:main"
+io24-eq-setup = "io24_eq_setup:main"
 
 # Flat modules rather than a package: the driver grew as a set of peer modules
 # that import each other by name, and renaming them into a package would break
 # every path in PROTOCOL.md that points at the code behind a finding.
 [tool.setuptools]
 py-modules = [
-    "io24", "io24_dsp", "io24_mixer", "io24_fx", "io24_meters",
+    "io24_eq_setup", "io24", "io24_dsp", "io24_mixer", "io24_fx", "io24_meters", "io24_dynamics_rack",
     "io24_mbc", "io24_uc_comp", "io24_voicefx_delay", "io24_native_stat", "io24_native_strip", "io24_preset_record", "io24_presets",
-    "io24_alt_eq", "io24_uc472_passive_eq", "io24_uc472_vintage_eq",
-    "io24_scene", "io24d", "io24gtk", "ucnet_shim", "calibrate",
+    "io24_alt_eq",
+    "io24_eq_native", "io24_eq_reference", "io24_uc472_passive_eq", "io24_uc472_vintage_eq",
+    "io24_scene", "io24_rack_reference", "io24_retro_rack", "io24d", "io24gtk", "ucnet_shim", "calibrate",
 ]
 
 [tool.setuptools.data-files]
 "share/io24" = ["io24_uc_comp.c", "io24_voicefx_delay.c"]
+"share/io24/design" = [
+    "docs/design/standard-gain-knob.png",
+    "docs/design/standard-q-knob.png",
+    "docs/design/passive-continuous-knob.png",
+    "docs/design/passive-selector-knob.png",
+    "docs/design/vintage-low-knob.png",
+    "docs/design/vintage-lowmid-knob.png",
+    "docs/design/vintage-himid-knob.png",
+    "docs/design/vintage-high-knob.png",
+    "docs/design/passive-program-eq-calibration-nodes.png",
+    "docs/design/passive-program-eq-calibration-underlay.png",
+    "docs/design/passive-program-eq-faceplate.png",
+    "docs/design/passive-program-eq-reference.png",
+    "docs/design/standard-parametric-eq-calibration-nodes.png",
+    "docs/design/standard-parametric-eq-calibration-underlay.png",
+    "docs/design/standard-parametric-eq-faceplate.png",
+    "docs/design/standard-parametric-eq-reference.png",
+    "docs/design/vintage-eq-calibration-nodes.png",
+    "docs/design/vintage-eq-calibration-underlay.png",
+    "docs/design/vintage-eq-faceplate.png",
+    "docs/design/vintage-eq-reference.png",
+    "docs/design/limiter-faceplate.png",
+    "docs/design/limiter-knob.png",
+    "docs/design/limiter-calibration-underlay.png",
+    "docs/design/limiter-calibration-nodes.png",
+]

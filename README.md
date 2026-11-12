@@ -13,9 +13,27 @@ to set up. The independent
 [io24 Controller for Android](https://github.com/Ajuntanaga/io24-android) talks
 to the interface directly from a phone and does not depend on this Host.
 
+## Project status
+
+Active development is paused while the Host is used day to day. This snapshot
+includes the finished rack interface and the supported controls described below.
+The remaining device and firmware limitations are documented here; custom
+firmware extensions are not part of this release.
+
+## Download
+
+[Download the Linux source ZIP](https://github.com/Ajuntanaga/io24/archive/refs/heads/main.zip),
+extract it, and open a terminal in the extracted `io24-main` folder. The download
+contains the app, rack artwork, documentation, and tests. It does not include
+virtual machines, development environments, or proprietary firmware.
+
+Keep the extracted folder if you use `install-desktop.sh`: its launcher runs
+from that location. Your existing local presets and settings are separate from
+this download.
+
 ## Quick start
 
-Here is a clean setup for Debian or Ubuntu:
+From the extracted folder, here is a clean setup for Debian or Ubuntu:
 
 ```bash
 sudo apt install build-essential libusb-1.0-0 pipewire-bin wireplumber \
@@ -60,21 +78,23 @@ day:
 
 | Area | Linux Host support |
 |---|---|
-| Inputs | gain, phantom power, mute, fixed 80 Hz low cut, stereo link, and automatic Host-side leveling |
+| Inputs | gain, phantom power, mute, channel HPF power, stereo link, and automatic Host-side leveling |
 | Mixer | Main, Mix A, and Mix B levels and assigns; source and output mute; bus masters; solo; monitor blend; headphones source; persistent Mirror Main |
-| Fat Channel | digital HPF, gate, Standard/Tube/FET compressors, limiter, four-band Standard EQ, Passive Program EQ, and Vintage 1970s EQ |
+| Fat Channel | variable cutoff for the channel HPF, gate, Standard/Tube/FET compressors, limiter, four-band Standard EQ, Passive Program EQ, and Vintage 1970s EQ |
 | Device reverb | shared block-202 reverb, measured working with both inputs feeding it |
 | Voice FX | Transformer, Detuner, Vocoder, Ring Modulator, Filters, and Delay in the exact UC XML control order. Each model retains its settings, while turning one **On** turns the other five off, matching UC's single active rack. All six are verified on Input 1; models 1–5 are verified on Input 2. Above 48 kHz, Delay automatically moves to the safe Host insert instead of selecting the unaccepted high-rate firmware model. |
 | Host effects | four-band multiband compressor and the safe high-rate Voice FX Delay fallback |
-| Presets | channel presets, full Host setup files, automatic recovery, exact front-panel block writes, and the UC Device Presets library flow |
+| Presets | channel presets, full Host setup files, automatic recovery, unverified front-panel block sends, and the UC Device Presets library flow |
 | Scenes | import and export using Universal Control's `.scene` vocabulary, with validation and rollback reporting |
 | Device settings | 44.1/48/88.2/96 kHz, buffer size, output delay, preset-button mode, Channel Mute Sync, and component names stored by the Host |
 | Metering | both inputs, Main, Mix A, Mix B, and gain reduction |
 
-The GTK app keeps both channel strips visible, includes draggable EQ nodes and
-a live response view, and uses the recovered rack artwork and component layout
-for Voice FX. The app can open before the interface is connected and attaches
-when the device appears.
+The GTK app keeps both channel strips visible and puts all EQ operation on the
+rack faceplates. Standard EQ has draggable response nodes, four Gain knobs,
+four dedicated Q knobs, per-band power and shape controls, and one global
+power switch. Passive and Vintage use their exact recovered parameter sets in
+the same-size rack bay. The app can open before the interface is connected and
+attaches when the device appears.
 
 Only one process can own the USB control interface at a time. Run
 `io24-mixer`, `io24d`, or `io24-ucnet-shim`, not several of them together.
@@ -227,9 +247,10 @@ or standalone Voice FX proof. **Load** replays the retained record through the
 normal Fat Channel and Voice FX setters, which matches UC's RestorePreset
 behavior.
 
-The chosen front-panel block must be inactive while it is replaced. The Host
-will ask you to choose the other block if that destination is currently
-playing. A library entry is not silently assigned to a front-panel button;
+Either front-panel block can be replaced after confirmation. The chooser
+marks the currently selected block **Playing**; that label does not prevent
+replacement or verify its stored sound. A library entry is not silently
+assigned to a front-panel button;
 these remain two different storage collections.
 
 Fat Channel state has been confirmed audible without the Host after device
@@ -311,12 +332,13 @@ them.
   dedicated audible A/B check is still pending. Their editable rack panels use
   original project artwork documented in
   [`docs/design`](docs/design/README.md), with every knob and graph driven by
-  the exact decoded controls.
+  the decoded semantic controls and exact device design kept off the UI thread.
 - The compressor knee interpretation remains inferred.
 
-These limits are tracked in [PROTOCOL.md](PROTOCOL.md). That file preserves old
-experiments as historical evidence, so the newest dated result controls when an
-older section disagrees.
+The investigation is recorded in [PROTOCOL.md](PROTOCOL.md), including
+experiments and conclusions later superseded. Use this README and the
+[manual](GUIDE.md) for current application behavior; dated protocol entries
+describe the evidence available at the time.
 
 ## Project layout
 
@@ -395,8 +417,27 @@ program can ask PipeWire or ALSA to change the clock without going through the
 Host's preflight. Turn Voice FX Delay off before making a direct external clock
 change, then let the Host observe the new rate before turning it back on.
 
-The DFU interface reports `Upload Unsupported`, so the device cannot provide a
-recovery image before a write. No custom firmware image is included here.
+## Firmware research status
+
+The DFU interface reports `Upload Unsupported`, and the attempted DFU readback
+stalled, so we have no recovery image acquired through that route. No custom
+firmware image is included here.
+
+The bootloader rejected metadata from both genuine stock 1.28 and historical
+1.19 packages under the corrected probe sequence. Subsequent direct-driver
+installation attempts also stalled. The offline comparison of Universal Control
+5.1.1 found the same stock io24 1.28 payload and compatibility gate; that
+comparison identified no alternate image or software bypass. These results do
+not establish whether the blocker is a missing protocol step or a device
+restriction.
+
+The software-only routes investigated so far have reached a dead end. Physical
+SWD/JTAG or external-flash acquisition is the next identified investigation
+route, not a proven requirement or a guaranteed solution: debug access may be
+disabled or read-protected. An official recovery tool, a capture of a successful
+update, or a bootloader image could still resolve the gap without opening the
+unit. Firmware-extension work is paused; these findings do not establish a
+working custom-firmware installation path.
 
 ## License and source boundary
 
@@ -406,9 +447,27 @@ GPL-3.0-or-later. See [LICENSE](LICENSE).
 Vendor installers, DLLs, firmware, extracted factory preset bodies, decompiler
 output, local captures, personal paths, device serials, VMs, and agent work
 records are not part of the public repository or Python wheel. Optional factory
-data and exact alternate-EQ coefficients must be recovered from your own local
-Universal Control installation. The Host remains useful without that optional
+preset data must be recovered from your own local Universal Control
+installation. All three EQ models work without that installation. The Host remains useful without that optional
 catalog.
 
 [PUBLICATION.md](PUBLICATION.md) records the complete clean-source boundary and
 the release checks used before publishing.
+
+## Three native EQ models
+
+Standard, Passive, and Vintage EQ work out of the box on Linux. No Windows
+DLL, Universal Control installation, Wine, or disassembler is needed for EQ.
+The existing controls, defaults, live routing, and preset coefficient layout
+are preserved.
+
+Passive and Vintage use native circuit calculations with explicit binary32
+rounding. The regression fixture covers 808 reference cases across 44.1, 48,
+88.2, and 96 kHz; every coefficient matches the retained instruction
+interpreter's output byte for byte. This verifies calculation parity, not a
+new hardware or listening test.
+
+For development only, the legacy oracle and `io24-eq-setup` remain available.
+The optional `re` dependency installs its disassembler. A developer can supply
+the pinned UC 4.7.2 DLL locally for comparison; it is never included in the
+source release or wheel and is not used by the Host's EQ calculations.

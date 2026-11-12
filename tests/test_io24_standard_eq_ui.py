@@ -6,6 +6,7 @@ outer shelf selectors independent.  Nothing here opens USB.
 """
 
 import copy
+from types import SimpleNamespace
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -192,6 +193,36 @@ class ExactUcXmlContractTests(unittest.TestCase):
 
 
 class IndependentPowerRoutingTests(unittest.TestCase):
+    def test_faceplate_band_lamp_uses_the_existing_band_power_field(self):
+        window = _window()
+        window.eq_on_by_ch[1] = True
+        band = window.bands_by_ch[1][0]
+        band.update(on=True, mode="lowshelf", shape="lowshelf")
+
+        self.assertTrue(window._set_standard_band_enabled(1, 0, False))
+
+        self.assertEqual((band["on"], band["mode"], band["shape"]),
+                         (False, "lowshelf", "off"))
+        self.assertFalse(window.w[1]["band_on"].get_active())
+        device = _Device()
+        window.ctl.run(device)
+        self.assertEqual(
+            [call for call in device.calls if call[2] == 0][-1][3], "off")
+
+    def test_faceplate_mode_button_only_toggles_existing_outer_shapes(self):
+        window = _window()
+        window.eq_on_by_ch[1] = True
+        low = window.bands_by_ch[1][0]
+        low.update(on=True, mode="lowshelf", shape="lowshelf")
+
+        self.assertTrue(window._toggle_standard_band_mode(1, 0))
+        self.assertEqual((low["mode"], low["shape"]),
+                         ("peaking", "peaking"))
+        writes = len(window.ctl.jobs)
+
+        self.assertFalse(window._toggle_standard_band_mode(1, 1))
+        self.assertEqual(len(window.ctl.jobs), writes)
+
     def test_global_power_preserves_bands_and_replays_the_right_channel(self):
         window = _window()
         window.eq_on_by_ch[1] = True
@@ -241,18 +272,25 @@ class IndependentPowerRoutingTests(unittest.TestCase):
         band = window.bands_by_ch[1][0]
         self.assertEqual((band["mode"], band["on"], band["shape"]),
                          ("lowshelf", False, "off"))
-        self.assertEqual(device.calls[-1][3], "off")
+        # A Standard write replays the complete four-band chain; inspect the
+        # edited band's call rather than assuming it is sent last.
+        self.assertEqual(
+            [call for call in device.calls if call[2] == 0][-1][3], "off")
 
         row.set_active(True)
         window._band_power_changed(row, None, 1)
         window.ctl.run(device)
-        self.assertEqual(device.calls[-1][3], "lowshelf")
+        self.assertEqual(
+            [call for call in device.calls if call[2] == 0][-1][3],
+            "lowshelf")
 
         shelf = window.w[1]["shelf"]
         shelf.set_active(False)
         window._shelf_changed(shelf, None, 1)
         window.ctl.run(device)
-        self.assertEqual(device.calls[-1][3], "peaking")
+        self.assertEqual(
+            [call for call in device.calls if call[2] == 0][-1][3],
+            "peaking")
         self.assertTrue(window.bands_by_ch[1][0]["on"])
 
 
@@ -279,11 +317,12 @@ class SemanticPersistenceTests(unittest.TestCase):
         self.assertIn("Input 1 and 2", message)
         self.assertEqual(target.ctl.jobs, [])
 
-    def test_alternate_model_channel_is_not_serialized_as_standard(self):
+    def test_alternate_model_keeps_its_dormant_standard_state(self):
         window = _window()
         window.alt_eq_by_ch[2] = {"model": "vintage", "on": True}
         state = window._standard_eq_state()
-        self.assertEqual(set(state["channels"]), {"1"})
+        self.assertEqual(set(state["channels"]), {"1", "2"})
+        self.assertEqual(len(state["channels"]["2"]["bands"]), 4)
 
     def test_reconnect_carries_semantic_eq_beside_the_effective_shadow(self):
         state = _window()._standard_eq_state()
@@ -316,3 +355,28 @@ class SemanticPersistenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ControlResetTests(unittest.TestCase):
+    def test_control_resets_q_gain_or_graph_coordinates_without_power_change(self):
+        for target, expected in (("q", {"q": .6}),
+                                 ("gain", {"gain": 0.0}),
+                                 ("node", {"gain": 0.0, "freq": 320.0})):
+            with self.subTest(target=target):
+                values = {key: _Value(99) for key in ("q", "gain", "freq")}
+                win = SimpleNamespace(_alt_eq=lambda ch: None,
+                                      select_band=mock.Mock())
+                curve = SimpleNamespace(
+                    win=win, channel=1, _power_at=lambda x,y: False,
+                    _flatten_at=lambda x,y: False,
+                    _q_knob_at=lambda x,y: 1 if target == "q" else None,
+                    _knob_at=lambda x,y: 1 if target == "gain" else None,
+                    _hit_band=lambda x,y: 1, wid=lambda key: values[key])
+                gesture = SimpleNamespace(
+                    get_current_event_state=lambda: io24gtk.Gdk.ModifierType.CONTROL_MASK,
+                    set_state=mock.Mock())
+                io24gtk.EQCurve._clicked(curve, gesture, 1, 0, 0)
+                win.select_band.assert_called_once_with(1, 1)
+                for key, widget in values.items():
+                    self.assertEqual(widget.get_value(), expected.get(key, 99))
+                gesture.set_state.assert_called_once()

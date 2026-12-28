@@ -73,11 +73,15 @@ from io24_preset_record import (           # noqa: E402
 from io24d import Device, wait_for_device  # noqa: E402
 
 # JaSt slots (PROTOCOL.md §6)
-M_IN1, M_IN2 = 4, 6
+M_IN1, M_IN2, M_IN3 = 4, 6, 8
 M_MAIN = (12, 13)
 M_MIXA = (14, 15)
 M_MIXB = (16, 17)
-P_HP, P_MAIN, P_BLEND, P_G1, P_G2 = 43, 44, 45, 46, 47
+P_HP, P_MAIN, P_BLEND = 43, 44, 45
+P_G1, P_G2, P_G3 = 46, 47, 48
+# ponytail: slots 8 and 48 are the io44 line-in meter/gain, guessed as the
+# next consecutive slot each. Confirm against an io44 state blob when it next
+# stays on the bus; wrong here only misdraws the hidden-on-io24 strip.
 
 PROFILE = bool(os.environ.get('IO24_PROFILE'))
 BAND_NAMES = [spec["name"] for spec in io24_presets.STANDARD_EQ_BAND_SPECS]
@@ -675,11 +679,12 @@ class Ctl:
         self.dev = dev
         cached = self._cached_shadow_count(dev)
         self.snap = {
-            "in": [-99.0, -99.0], "main": [-99.0, -99.0],
+            "in": [-99.0, -99.0, -99.0], "main": [-99.0, -99.0],
             "mixa": [-99.0, -99.0], "mixb": [-99.0, -99.0],
-            "gain": [0.0, 0.0], "hp": 0.0, "mainvol": 0.0, "blend": 0.0,
+            "gain": [0.0, 0.0, 0.0], "hp": 0.0, "mainvol": 0.0, "blend": 0.0,
             "phantom": [False, False], "gr": {1: {"gate": 0.0, "comp": 0.0, "lim": 0.0},
-                   2: {"gate": 0.0, "comp": 0.0, "lim": 0.0}},
+                   2: {"gate": 0.0, "comp": 0.0, "lim": 0.0},
+                   3: {"gate": 0.0, "comp": 0.0, "lim": 0.0}},
             "sel": [0, 2], "chsel": [True, False],
             "preset_off": [False, False], "preset_slot": [0, 0],
             "mute": [False, False], "hpmute": False, "link": False,
@@ -795,7 +800,7 @@ class Ctl:
                     f = self.dev.dev.floats(rsp) if rsp else None
                     if n % 6 == 0 and f:
                         gr = {}
-                        for ch in (1, 2):
+                        for ch in (1, 2, 3):
                             g = {}
                             for blk in ("gate", "comp", "lim "):
                                 r = self.dev.dev.read_reduction(blk, ch)
@@ -804,11 +809,11 @@ class Ctl:
                         self.snap["gr"] = gr
                 if f:
                     s = self.snap
-                    s["in"] = [db(f[M_IN1]), db(f[M_IN2])]
+                    s["in"] = [db(f[M_IN1]), db(f[M_IN2]), db(f[M_IN3])]
                     s["main"] = [db(f[i]) for i in M_MAIN]
                     s["mixa"] = [db(f[i]) for i in M_MIXA]
                     s["mixb"] = [db(f[i]) for i in M_MIXB]
-                    s["gain"] = [f[P_G1], f[P_G2]]
+                    s["gain"] = [f[P_G1], f[P_G2], f[P_G3]]
                     s["hp"], s["mainvol"], s["blend"] = f[P_HP], f[P_MAIN], f[P_BLEND]
                     raw = struct.pack("<f", f[50])
                     s["phantom"] = [bool(raw[0]), bool(raw[1])]
@@ -6968,6 +6973,7 @@ class Win(Adw.ApplicationWindow):
         # without one shared guard those GTK signals enqueue fresh DSP writes
         # and can overwrite the state that was just loaded.
         self._adopt_mute = False
+        self._rev_mute = False
         self._order_mute = False
         self._fx_mute = False
         self._phones_source_mute = False
@@ -7230,7 +7236,42 @@ class Win(Adw.ApplicationWindow):
             else:
                 self.say("Revelator io24 connected")
                 GLib.idle_add(self._sync_mix_widgets)
+        show_linein = self._is_io44()
+        self.linein_strip.set_visible(show_linein)
+        for w in getattr(self, "_linein_routing_widgets", ()):
+            w.set_visible(show_linein)
+        self._apply_channel_io(show_linein)
         return True
+
+    def _apply_channel_io(self, io44):
+        """Recalibrate per-input controls that differ between unit types.
+
+        The io44's second mic preamp trims to 0..30 dB and carries no phantom
+        bus; the io24 keeps the familiar 0..60 dB and 48V on both inputs.
+        Built at 0..60 dB, so an io44 rescales just the channel-two fader and
+        hides its 48V button.
+        """
+        f2 = self.gain_faders.get(2)
+        if f2 is not None:
+            if io44:
+                f2.w.get_adjustment().configure(
+                    max(0.0, min(30.0, f2.w.get_value())), 0.0, 30.0,
+                    0.05, 0.0, 0.0)
+            else:
+                f2.w.get_adjustment().configure(
+                    f2.w.get_value(), 0.0, 60.0, 0.05, 0.0, 0.0)
+        ph = getattr(self, "phantom_live", {}).get(2)
+        if ph is not None:
+            ph.w.set_visible(not io44)
+
+    def _is_io44(self):
+        """Whether the enumerated control device is the twin io44."""
+        for p in self._usb_entry():
+            try:
+                return open(p + "/idProduct").read().strip() == "0424"
+            except Exception:
+                return False
+        return False
 
     def _fx_anim(self):
         """Advance the FX signature. Only while its page is visible — an
@@ -7551,37 +7592,76 @@ class Win(Adw.ApplicationWindow):
         return b
 
     def _input_strip(self, ch):
-        indicator = PresetIndicator()
+        # ponytail: the io44 line-in gets no preset indicator — line presets
+        # belong to the still-2-channel fat-channel page; _tick sync assumes (1,2).
+        indicator = PresetIndicator() if ch != 3 else None
         self.preset_indicators = getattr(self, "preset_indicators", {})
-        self.preset_indicators[ch] = indicator
-        box = self._strip("Channel %d" % ch, title_suffix=indicator)
+        if indicator is not None:
+            self.preset_indicators[ch] = indicator
+        title = "Line in" if ch == 3 else "Channel %d" % ch
+        box = self._strip(title, title_suffix=indicator)
         row = mixer_fader_bank(8)           # 260 px is a floor; it grows
         m = Meter()
         self.meters["in%d" % ch] = m
         row.append(m)
-        f = fader(0, 60, 0.05)
-        reset_on_double_click(f, 0.0, lambda v: "%.1f dB" % v)
-        row.append(f)
-        box.append(row)
 
-        val = Gtk.Label(label="0.0 dB")
-        val.add_css_class("numeric")
-        box.append(val)
-        f.connect("value-changed", lambda w: val.set_text("%.1f dB" % w.get_value()))
+        def fader_column(f, label_fn, name):
+            reset_on_double_click(f, 0.0, label_fn)
+            c = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            v = Gtk.Label(label=label_fn(0.0))
+            v.add_css_class("numeric")
+            f.connect("value-changed",
+                      lambda w: v.set_text(label_fn(w.get_value())))
+            c.append(f); c.append(v)
+            lab = Gtk.Label(label=name)
+            lab.add_css_class("caption"); lab.add_css_class("dim-label")
+            c.append(lab)
+            row.append(c)
+
+        # Level: the channel's level into Main, -60..0 (mirrors the routing
+        # main cell; both push the same set_send_db and _sync_mix_widgets
+        # pulls both). A stereo line-in fades both legs at once.
+        lf = fader(-60.0, 0.0, 0.1)
+        lvl_thr = Throttle(
+            lambda v, c=ch: self.ctl.submit(
+                lambda dev: dev.set_send_db("line/ch%d" % c, "main", v)),
+            0.002)
+
+        def level_moved(w, t=lvl_thr):
+            if not self._mix_mute:
+                t(w.get_value())
+        lf.connect("value-changed", level_moved)
+        fader_column(lf, lambda v: "%.1f dB" % v, "Level")
+        self.level_widgets = getattr(self, "level_widgets", {})
+        self.level_widgets[ch] = lf
+
+        # Gain/Trim (preamp): 0..60 for ch1, 0..30 for the io44's ch2, -12..12
+        # for the stereo line-in. The io44 fixes channel two's range at attach.
+        f = fader(-12.0, 12.0, 0.05) if ch == 3 else fader(0, 60, 0.05)
+        fader_column(f, lambda v: "%.1f dB" % v,
+                     "Trim" if ch == 3 else "Gain")
         self.live.append(Live(f, lambda v, c=ch: self._set("gain", c, v)))
         self.gain_faders = getattr(self, "gain_faders", {})
         self.gain_faders[ch] = self.live[-1]
-        auto = Gtk.ToggleButton(label="Auto")
-        auto.set_margin_start(6); auto.set_margin_end(6)
-        auto.set_tooltip_text(
-            "Measure full three-second windows and adjust in quiet gaps")
-        auto.connect("toggled", self._autogain_toggled, ch)
-        box.append(auto)
-        self.autogain_toggles = getattr(self, "autogain_toggles", {})
-        self.autogain_toggles[ch] = auto
+        box.append(row)
 
-        for label, param in (("48V", "phantom"), ("Mute", "mute"),
-                             ("HPF", "hpf")):
+        if ch != 3:
+            auto = Gtk.ToggleButton(label="Auto")
+            auto.set_margin_start(6); auto.set_margin_end(6)
+            auto.set_tooltip_text(
+                "Measure full three-second windows and adjust in quiet gaps")
+            auto.connect("toggled", self._autogain_toggled, ch)
+            box.append(auto)
+        self.autogain_toggles = getattr(self, "autogain_toggles", {})
+        if ch != 3:
+            self.autogain_toggles[ch] = auto
+
+        # A line input (io44 ch3) carries no phantom bus, so it gets no 48V
+        # button; its mute/HPF are write-only, exactly as they already are on
+        # the two microphone inputs.
+        params = (("Mute", "mute"), ("HPF", "hpf")) if ch == 3 else \
+            (("48V", "phantom"), ("Mute", "mute"), ("HPF", "hpf"))
+        for label, param in params:
             t = Gtk.ToggleButton(label=label)
             t.set_margin_start(6); t.set_margin_end(6)
             self.live.append(Live(t, lambda v, p=param, c=ch: self._set(p, c, v),
@@ -7603,7 +7683,7 @@ class Win(Adw.ApplicationWindow):
         g.set_margin_top(6)
         box.append(g)
         if not hasattr(self, "gr_bars"):
-            self.gr_bars = {1: {}, 2: {}}
+            self.gr_bars = {1: {}, 2: {}, 3: {}}
         if True:
             for key, nm in (("gate", "Gate"), ("comp", "Comp"), ("lim", "Lim")):
                 r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -7642,6 +7722,33 @@ class Win(Adw.ApplicationWindow):
                 pair.append(m)
             grid.attach(pair, column, 1, 1, 1)
         box.append(grid)
+
+        # Each bus's Level (-60..0 dB), the same host-side master the Routing
+        # "Master" row drives — two faces of the one set_bus_master value.
+        brow = mixer_fader_bank(12, homogeneous=True)
+        brow.set_margin_start(16); brow.set_margin_end(16)
+        brow.set_margin_top(10)
+        self.bus_level_widgets = {}
+        for bus, bname in (("main", "Main"), ("mixa", "Mix A"), ("mixb", "Mix B")):
+            c = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            f = fader(-60.0, 0.0, 0.1)
+            reset_on_double_click(f, 0.0, lambda v: "%.1f dB" % v)
+            v = Gtk.Label(label="0.0 dB"); v.add_css_class("numeric")
+            f.connect("value-changed", lambda w, l=v: l.set_text("%.1f dB" % w.get_value()))
+            mthr = Throttle(
+                lambda v, b=bus: self.ctl.submit(
+                    lambda dev: dev.set_bus_master(b, v)), 0.010)
+
+            def bus_level_moved(w, t=mthr):
+                if not self._mix_mute:
+                    t(w.get_value())
+            f.connect("value-changed", bus_level_moved)
+            self.bus_level_widgets[bus] = f
+            lab = Gtk.Label(label=bname)
+            lab.add_css_class("caption"); lab.add_css_class("dim-label")
+            c.append(f); c.append(v); c.append(lab)
+            brow.append(c)
+        box.append(brow)
         box.append(Gtk.Box(height_request=8))
         return box
 
@@ -7756,8 +7863,12 @@ class Win(Adw.ApplicationWindow):
         b = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2,
                     homogeneous=True)
         b.set_margin_start(6); b.set_margin_end(6)
+        # The io44's third input (line/ch3). Built always so the worker feeds it
+        # and attach can reveal it; hidden until that unit is actually present.
+        self.linein_strip = self._input_strip(3)
+        self.linein_strip.set_visible(False)
         strips = (self._input_strip(1), self._input_strip(2),
-                  self._bus_strip(), self._master_strip())
+                  self.linein_strip, self._bus_strip(), self._master_strip())
         for w in strips:
             w.set_hexpand(True)
             b.append(w)
@@ -9595,6 +9706,7 @@ class Win(Adw.ApplicationWindow):
                 self._adopt_processing_mix(ch, 0.0 if off else 1.0)
 
     SOURCES = [("line/ch1", "Input 1"), ("line/ch2", "Input 2"),
+               ("line/ch3", "Line in"),
                ("return/ch1", "USB playback 1-2"), ("return/ch2", "USB playback 3-4"),
                ("return/ch3", "USB playback 5-6"), ("fxreturn/ch1", "FX return")]
     BUSES = [("main", "Main out"), ("mixa", "Mix A"), ("mixb", "Mix B")]
@@ -9691,6 +9803,9 @@ class Win(Adw.ApplicationWindow):
         sep.set_margin_top(2); sep.set_margin_bottom(2)
         grid.attach(sep, 0, 2, 4, 1)
 
+        # The io44's line-input row is hidden on the io24 (same rule as the
+        # mixer strip: line/ch3 does not exist there, so no dead solo/route).
+        self._linein_routing_widgets = []
         for rown, (src, sname) in enumerate(self.SOURCES):
             source_head = Gtk.Box(
                 orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
@@ -9706,6 +9821,8 @@ class Win(Adw.ApplicationWindow):
                 source_head.append(source_mute)
                 self.source_mute_widgets[src] = source_mute
             grid.attach(source_head, 0, 3 + rown, 1, 1)
+            if src == "line/ch3":
+                self._linein_routing_widgets.append(source_head)
             for col, (bus, bname) in enumerate(self.BUSES):
                 cellbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
                                   spacing=4)
@@ -9744,6 +9861,8 @@ class Win(Adw.ApplicationWindow):
                 cellbox.append(sc); cellbox.append(lbl); cellbox.append(off)
                 cellbox.append(solo)
                 grid.attach(cellbox, 1 + col, 3 + rown, 1, 1)
+                if src == "line/ch3":
+                    self._linein_routing_widgets.append(cellbox)
                 self.mix_widgets[(src, bus)] = (sc, off)
                 self.solo_widgets[(src, bus)] = solo
 
@@ -9825,6 +9944,12 @@ class Win(Adw.ApplicationWindow):
                     off.set_tooltip_text("Add to mix at 0 dB")
             for bus, msc in self.bus_master_widgets.items():
                 msc.set_value(max(-40.0, min(10.0, dev.bus_master(bus))))
+            for bus, lf in getattr(self, "bus_level_widgets", {}).items():
+                lf.set_value(max(-60.0, min(0.0, dev.bus_master(bus))))
+            for ch, lf in getattr(self, "level_widgets", {}).items():
+                lvl = dev.send_db("line/ch%d" % ch, "main")
+                if lvl is not None:
+                    lf.set_value(max(-60.0, min(0.0, lvl)))
             for source, mute in getattr(
                     self, "source_mute_widgets", {}).items():
                 mute.set_active(dev.source_muted(source))
@@ -10468,8 +10593,14 @@ class Win(Adw.ApplicationWindow):
         page.add(lv)
 
         idg = Adw.PreferencesGroup(title="Device")
-        for t, v in (("Model", "Revelator io24"),
-                     ("USB ID", "194f:0422"),
+        self._usb_product = self._usb_sysattr("product") or "Revelator io24"
+        self._usb_id = ""
+        for p in self._usb_entry():
+            self._usb_id = (open(p + "/idVendor").read().strip() + ":" +
+                            open(p + "/idProduct").read().strip())
+            break
+        for t, v in (("Model", self._usb_product),
+                     ("USB ID", self._usb_id),
                      ("Firmware", self._bcd_device()),
                      ("Serial", self._usb_serial())):
             row = Adw.ActionRow(title=t)
@@ -10489,6 +10620,7 @@ class Win(Adw.ApplicationWindow):
         self.component_name_rows = {}
         for component, title in (
                 ("line/ch1", "Input 1"), ("line/ch2", "Input 2"),
+                ("line/ch3", "Line in"),
                 ("return/ch1", "USB playback 1–2"),
                 ("return/ch2", "USB playback 3–4"),
                 ("return/ch3", "USB playback 5–6"),
@@ -10547,26 +10679,33 @@ class Win(Adw.ApplicationWindow):
         return False
 
     def _usb_serial(self):
-        try:
-            for d in os.listdir("/sys/bus/usb/devices"):
-                b = "/sys/bus/usb/devices/" + d
-                if os.path.exists(b + "/idProduct") and \
-                   open(b + "/idProduct").read().strip() == "0422":
-                    return open(b + "/serial").read().strip()
-        except Exception:
-            pass
+        for p in self._usb_entry():
+            return open(p + "/serial").read().strip()
         return "unknown"
 
     def _bcd_device(self):
+        for p in self._usb_entry():
+            return open(p + "/bcdDevice").read().strip()
+        return "unknown"
+
+    def _usb_sysattr(self, name):
+        for p in self._usb_entry():
+            try:
+                return open(p + "/" + name).read().strip()
+            except Exception:
+                pass
+        return ""
+
+    def _usb_entry(self):
+        """First sysfs entry for the io24/io44 control interface parent."""
         try:
             for d in os.listdir("/sys/bus/usb/devices"):
                 b = "/sys/bus/usb/devices/" + d
                 if os.path.exists(b + "/idProduct") and \
-                   open(b + "/idProduct").read().strip() == "0422":
-                    return open(b + "/bcdDevice").read().strip()
+                   open(b + "/idProduct").read().strip() in ("0422", "0424"):
+                    yield b
         except Exception:
-            pass
-        return "unknown"
+            return
 
     def _apply_rate_change(self, want, previous=None):
         """Pin PipeWire after any required hardware-Delay preflight."""
@@ -12116,7 +12255,7 @@ class Win(Adw.ApplicationWindow):
         on = button.get_active()
         chans = (1, 2) if getattr(self, "link_both", False) else (ch,)
         if not hasattr(self, "_autogain_on"):
-            self._autogain_on = {1: False, 2: False}
+            self._autogain_on = {1: False, 2: False, 3: False}
         self._autogain_sync = True
         try:
             for c in chans:
@@ -12161,7 +12300,7 @@ class Win(Adw.ApplicationWindow):
         return None
 
     def _autogain_groups(self):
-        on = tuple(c for c in (1, 2)
+        on = tuple(c for c in (1, 2, 3)
                    if getattr(self, "_autogain_on", {}).get(c))
         if getattr(self, "link_both", False) and on == (1, 2):
             return [on]
@@ -13426,6 +13565,7 @@ class Win(Adw.ApplicationWindow):
         if page == "mix":
             self.meters["in1"].set_db(s["in"][0])
             self.meters["in2"].set_db(s["in"][1])
+            self.meters["in3"].set_db(s["in"][2])
             for bus in ("main", "mixa", "mixb"):
                 for side in (0, 1):
                     self.meters["%s%d" % (bus, side)].set_db(s[bus][side])
@@ -13455,8 +13595,9 @@ class Win(Adw.ApplicationWindow):
         if not s["alive"]:
             return True
         self._maybe_resume(s)
-        for ch in (1, 2):
+        for ch in (1, 2, 3):
             self.gain_faders[ch].pull(s["gain"][ch - 1])
+        for ch in (1, 2):
             self.phantom_live[ch].pull(s["phantom"][ch - 1])
         self.mon["mainvol"].pull(s["mainvol"])
         self.mon["hp"].pull(s["hp"])

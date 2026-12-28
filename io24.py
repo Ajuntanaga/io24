@@ -40,7 +40,9 @@ import time
 import usb.core
 import usb.util
 
-VID, PID = 0x194F, 0x0422
+VID = 0x194F
+# io24 and its twin the io44 share one control protocol and control interface.
+PIDS = (0x0422, 0x0424)
 IFACE, EP_OUT, EP_IN = 5, 0x01, 0x81
 
 # FourCC constants (C 'A'<<24|... ; stored little-endian => byte-reversed on wire)
@@ -952,9 +954,11 @@ def inspect_preset(path):
 
 class Io24:
     def __init__(self, shadow=True):
-        self.dev = usb.core.find(idVendor=VID, idProduct=PID)
+        self.dev = usb.core.find(idVendor=VID,
+                                 custom_match=lambda d: d.idProduct in PIDS)
         if self.dev is None:
-            raise SystemExit("Revelator io24 (194f:0422) not found — plugged in?")
+            raise SystemExit("Revelator io24/io44 (194f:0422/0424) "
+                             "not found — plugged in?")
         usb.util.claim_interface(self.dev, IFACE)
         self.dev.set_interface_altsetting(interface=IFACE, alternate_setting=1)
         intf = self.dev.get_active_configuration()[(IFACE, 1)]
@@ -1185,10 +1189,14 @@ class Io24:
         self.set_param(2, max(0.0, min(1.0, value)))
 
     def set_gain(self, channel, db):
-        """Preamp gain in dB, 0..60. channel 1 or 2 ('Para' wire id 3)."""
-        if channel not in (1, 2):
-            raise ValueError("channel must be 1 or 2")
-        self.set_param(3, max(0.0, min(60.0, db)), index=channel - 1)
+        """Preamp/trim gain in dB, channel-range per attached unit
+        ('Para' wire id 3): 0..60 (io24 ch1/2, io44 ch1), 0..30 (io44 ch2),
+        -12..+12 (io44 line-in ch3)."""
+        if channel not in self.line_inputs:
+            raise ValueError("channel must be %s"
+                             % " or ".join(str(c) for c in self.line_inputs))
+        lo, hi = self.gain_ranges[channel]
+        self.set_param(3, max(lo, min(hi, float(db))), index=channel - 1)
 
     def set_fx_mix(self, channel, value):
         """Per-channel processing/effects mix, 0.0..1.0 (wire id 4).
@@ -1257,21 +1265,25 @@ class Io24:
         self.set_param(10, max(-1.0, min(1.0, value)))
 
     def set_phantom(self, channel, on):
-        """48V phantom power ('Pari' wire id 0)."""
-        if channel not in (1, 2):
-            raise ValueError("channel must be 1 or 2")
+        """48V phantom power ('Pari' wire id 0). The io44's ch2 has none."""
+        if channel not in self.phantom_inputs:
+            raise ValueError("channel must be %s"
+                             % " or ".join(str(c)
+                                            for c in self.phantom_inputs))
         self.set_param(0, 1 if on else 0, index=channel - 1, as_int=True)
 
     def set_highpass(self, channel, on):
         """Input high-pass filter ('Pari' wire id 5)."""
-        if channel not in (1, 2):
-            raise ValueError("channel must be 1 or 2")
+        if channel not in self.line_inputs:
+            raise ValueError("channel must be %s"
+                             % " or ".join(str(c) for c in self.line_inputs))
         self.set_param(5, 1 if on else 0, index=channel - 1, as_int=True)
 
     def set_mute(self, channel, on):
         """Input mute ('Pari' wire id 7)."""
-        if channel not in (1, 2):
-            raise ValueError("channel must be 1 or 2")
+        if channel not in self.line_inputs:
+            raise ValueError("channel must be %s"
+                             % " or ".join(str(c) for c in self.line_inputs))
         self.set_param(7, 1 if on else 0, index=channel - 1, as_int=True)
 
     def set_hp_mute(self, on):
@@ -1671,10 +1683,33 @@ class Io24:
     # the GTK surface behave like UC without pretending the labels were sent
     # to firmware.
     COMPONENT_PATHS = frozenset({
-        "line/ch1", "line/ch2",
+        "line/ch1", "line/ch2", "line/ch3",
         "return/ch1", "return/ch2", "return/ch3",
         "fxreturn/ch1", "aux/ch1", "aux/ch2", "main/ch1",
     })
+
+    @property
+    def is_io44(self):
+        """True for the twin io44: it adds a third analog input (line/ch3)."""
+        dev = getattr(self, "dev", None)
+        return int(getattr(dev, "idProduct", 0)) == 0x0424
+
+    @property
+    def line_inputs(self):
+        """Analog input channel numbers the attached unit actually has."""
+        return (1, 2, 3) if self.is_io44 else (1, 2)
+
+    @property
+    def gain_ranges(self):
+        """(lo, hi) dB per input channel's preamp/trim, as attached."""
+        if self.is_io44:
+            return {1: (0.0, 60.0), 2: (0.0, 30.0), 3: (-12.0, 12.0)}
+        return {1: (0.0, 60.0), 2: (0.0, 60.0)}
+
+    @property
+    def phantom_inputs(self):
+        """Input channels that carry a 48V phantom bus."""
+        return (1, 2) if not self.is_io44 else (1,)
 
     # Universal Control's own vocabulary for the same three buses. Its object
     # model gives every channel a `volume`, an `aux1` and an `aux2` (descriptor
@@ -1974,9 +2009,15 @@ class Io24:
     # saved while soloing still holds the real mix.
     #
     # line/ch3 is the generic backend's third analog input. The io24 has two,
-    # and nothing has shown that source id 6 exists here (the parameter matrix
-    # blocks it on applicability), so solo never writes it.
-    SOLO_SOURCES = tuple(s for s in MIXER_SOURCES if s != "line/ch3")
+    # and nothing on it shows source id 6 (the parameter matrix blocks it on
+    # applicability), so solo never writes it there. The io44 does have that
+    # third input, so it exits solo the same way every other source does.
+    @property
+    def SOLO_SOURCES(self):
+        if self.is_io44:
+            return tuple(self.MIXER_SOURCES)
+        return tuple(s for s in self.MIXER_SOURCES
+                     if s != "line/ch3")
 
     def _solo_state(self):
         if getattr(self, "_solo", None) is None:
